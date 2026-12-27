@@ -44,3 +44,74 @@ check() {
   if [ "$got" = "$(want "$3" "$4")" ] && [ "$rc" = 0 ] && [ "${meta%% *}" = 1 ]; then say "ok   $2: SHA-256 matches, curl $rc, meta $meta"
   else say "FAIL $2: sha '${got:-none}', curl $rc, meta $meta"; return 1; fi
 }
+
+# stage: a client, a balancer and a busy server. Sets C B S and c b s.
+# client -> balancer (its own address, port 443) -> IPIP tunnel -> server or its copy, both holding $VIP.
+# The balancer keeps no connection state: two nft sets say which connections are held and which are the copy's.
+stage() {
+network lab; image
+machine client; C=$M; c=$(address "$C")
+machine balancer; B=$M; b=$(address "$B")
+machine server --most-cpus 2; S=$M; s=$(address "$S")
+say "client $c, balancer $b, server $s"
+
+x "$S" "ip addr add $VIP/32 dev lo; ip link add t0 type ipip remote $b; ip link set t0 mtu 1400 up
+  sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.t0.rp_filter=0
+  ip rule add from $VIP lookup 100 priority 100; ip route add default dev t0 table 100"
+serve "$S" "${BURN:-4000}"
+x "$S" "cat /srv/cert.pem" > "$out/cert.pem"; x "$C" "mkdir -p /srv"; put "$C" "$out/cert.pem" /srv/cert.pem
+
+# fwmark_reflect: the reset for a packet goes back down the tunnel the packet came up.
+cat > "$out/balancer.nft" <<N
+table ip split {
+  set held { type ipv4_addr . inet_service; }
+  set moved { type ipv4_addr . inet_service; }
+  counter parent_refused { }
+  counter copy_refused { }
+  chain in {
+    type filter hook prerouting priority -300; policy accept;
+    iifname "eth0" ip daddr $b tcp dport 443 jump steer
+  }
+  chain steer {
+    ip saddr . tcp sport @held drop
+    meta mark set 1
+    ip saddr . tcp sport @moved meta mark set 2
+    ip daddr set $VIP
+  }
+  chain owner {
+    type filter hook forward priority 0; policy accept;
+    iifname { "parent", "copy" } ip daddr . tcp dport @held drop
+    iifname "parent" ip daddr . tcp dport @moved meta mark set 1 counter name parent_refused reject with tcp reset
+    iifname "copy" ip daddr . tcp dport != @moved meta mark set 2 counter name copy_refused reject with tcp reset
+    iifname "parent" ip ttl set 41
+    iifname "copy" ip ttl set 42
+  }
+  chain out {
+    type filter hook postrouting priority 0; policy accept;
+    oifname "eth0" ip saddr $VIP ip saddr set $b
+  }
+}
+N
+put "$B" "$out/balancer.nft" /balancer.nft
+x "$B" "sysctl -qw net.ipv4.ip_forward=1 net.ipv4.fwmark_reflect=1 net.ipv4.conf.all.rp_filter=0
+  ip link add parent type ipip remote $s; ip link set parent mtu 1400 up
+  ip rule add fwmark 1 lookup 101; ip route add default dev parent table 101; ip rule add fwmark 2 lookup 102
+  sysctl -qw net.ipv4.conf.parent.rp_filter=0 net.ipv4.conf.eth0.rp_filter=0; nft -f /balancer.nft"
+x "$C" "setsid tcpdump -i eth0 -s 80 -w /tmp/c.pcap tcp port 443 >/dev/null 2>&1 </dev/null & sleep 1"
+}
+K=
+diagnose() {
+  set +e
+  for m in "$C" "$B" "$S" "$K"; do [ -n "$m" ] && { echo "== $m"; x "$m" "ip -d -s addr; ip rule; ip route show table all; nft list ruleset; ss -tinm; nstat -az | grep -E 'Retrans|Reset|PAWS|InErr'; cat /srv/log 2>/dev/null"; }; done > "$out/state.txt" 2>&1
+  x "$C" "pkill tcpdump; sleep 1; true"; vx machine fs read "$C" /tmp/c.pcap --output "$out/client.pcap"
+}
+# split_off NAME ADDRESS SET: forks the server into K and gives it the connections of SET
+split_off() {
+  local held
+  x "$B" "ip link add copy type ipip remote $2; ip link set copy mtu 1400 up; sysctl -qw net.ipv4.conf.copy.rp_filter=0; ip route replace default dev copy table 102"
+  held=$(now); x "$B" "nft 'add element ip split held $3'"
+  fork "$S" "$1" "$2"; K=$M
+  # One transaction: at no instant do both, or neither, own a connection.
+  x "$B" "nft 'add element ip split moved $3; flush set ip split held'"
+  say "connections held for $(( $(now) - held )) ms"
+}
