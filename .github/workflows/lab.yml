@@ -1,0 +1,29 @@
+name: lab
+on:
+  push:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: lab-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  virtax:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./install.sh
+      - run: ./probe.sh
+      - name: What virtax and the host said
+        if: failure()
+        run: |
+          sudo journalctl --no-pager -n 150 -u 'virtax-*' | cut -c1-400 || true
+          sudo dmesg | tail -40
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
