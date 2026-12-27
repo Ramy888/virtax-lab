@@ -4,6 +4,7 @@
 .virtax-state/
 cluster.toml
 out/
+out-control.log
 CLAUDE.md
 AGENTS.md
 .claude/

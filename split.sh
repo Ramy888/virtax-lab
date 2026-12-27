@@ -5,6 +5,11 @@ set -euo pipefail
 trials=${TRIALS:-5} streams=${STREAMS:-8} bytes=$((${MB:-60} * 1048576))
 stage
 trap diagnose EXIT
+# The control: nobody holds packets and nobody checks who owns a connection. This must fail.
+if [ -n "${CONTROL:-}" ]; then
+  x "$B" "nft 'flush chain ip split owner; add rule ip split owner iifname parent ip ttl set 41; add rule ip split owner iifname copy ip ttl set 42; flush chain ip split steer; add rule ip split steer meta mark set 1; add rule ip split steer ip saddr . tcp sport @moved meta mark set 2; add rule ip split steer ip daddr set $VIP'"
+  say "control: ownership is not enforced"
+fi
 
 failed=0
 for ((t = 1; t <= trials; t++)); do
@@ -20,7 +25,7 @@ for ((t = 1; t <= trials; t++)); do
   say "$before connections were open, $((streams / 2)) moved"
   sleep 3
   say "open now: original $(x "$S" "ss -Htn state established sport = :443 | wc -l"), copy $(x "$K" "ss -Htn state established sport = :443 | wc -l")"
-  for ((i = 0; i < streams; i++)); do check "$C" "$t-$i" "${keys[i]}" "$bytes" 120 || failed=$((failed + 1)); done
+  for ((i = 0; i < streams; i++)); do check "$C" "$t-$i" "${keys[i]}" "$bytes" "${WAIT:-60}" || failed=$((failed + 1)); done
   x "$B" "nft list counters table ip split | grep packets; ip link del copy; nft flush set ip split moved"
   vx machine stop "$K" --force --wait >/dev/null; vx machine remove "$K" --disks all >/dev/null; K=
   [ "$failed" = 0 ] || break

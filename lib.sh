@@ -1,8 +1,9 @@
 # Shared by the experiments. Needs VIRTAX_API and VIRTAX_API_KEY.
 VIP=198.18.0.1
 out=${OUT:-out}; mkdir -p "$out"
-now() { date +%s%3N; }
-say() { printf '[%s] %s\n' "$(date +%T.%3N)" "$*"; }
+# Bash's own clock: `date +%s%3N` on ubuntu-26.04 (uutils) gave milliseconds that did not belong to their second.
+now() { local t=$EPOCHREALTIME; echo $((${t/[.,]/} / 1000)); }
+say() { printf '[%(%T)T] %s\n' -1 "$*"; }
 x() { local m=$1; shift; vx machine exec "$m" -- sh -c "$*"; }
 address() { x "$1" "ip -4 -o addr show dev eth0" | awk '{sub("/.*","",$4); print $4; exit}'; }
 put() { vx machine fs write "$1" "$3" --input "$2"; }
