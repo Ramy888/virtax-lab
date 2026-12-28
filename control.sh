@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# The split test with its rules taken away. It passes only if the split test notices.
+# Each test with the rule it tests taken away. It passes only if the test notices, for the right reason.
+#   control.sh ownership   nothing is held, and both machines may speak
+#   control.sh drain       the server is forked with requests it has not read
 set -uo pipefail
-CONTROL=1 TRIALS=1 WAIT=8 ./split.sh | tee out-control.log
-[ "${PIPESTATUS[0]}" != 0 ] || { echo "the split test did not notice"; exit 1; }
-grep -qE '^capture: .* [1-9][0-9]* late packets' out-control.log || { echo "it failed for another reason"; exit 1; }
-echo "PASS: without the rules the split test fails, and its capture says why"
+case $1 in
+  ownership) CONTROL=1 TRIALS=1 WAIT=8 ./split.sh; status=$?; reason='^capture: .* [1-9][0-9]* late packets' ;;
+  drain) NO_DRAIN=1 WARMUPS=0 BEFORE=0 TRIALS=1 ./crowd.sh 1000; status=$?; reason='FAIL [1-9][0-9]* requests were acted on twice' ;;
+esac > out-control.log
+cat out-control.log
+[ "$status" != 0 ] || { echo "the test did not notice"; exit 1; }
+grep -qE "$reason" out-control.log || { echo "it failed for another reason"; exit 1; }
+echo "PASS: without the rule the test fails, and says why"

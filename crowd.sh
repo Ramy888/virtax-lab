@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # crowd.sh N: N connections at once (60% downloads, 20% uploads, 20% idle), split in the middle, then
-# the idle ones ask again and new clients arrive. Every byte is checked and nobody may reconnect.
+# the idle ones ask again and new clients arrive. Every byte is checked, nobody may reconnect, and no
+# request may be acted on by both machines. Round 0 has no split: how long clients wait anyway.
 set -euo pipefail
 . ./lib.sh
-n=${1:-100} trials=${TRIALS:-3}
+n=${1:-100} trials=${TRIALS:-2}
 up=$((n / 5)) idle=$((n / 5)); down=$((n - up - idle))
 size=$((${TOTAL_MB:-900} * 1048576 / (down + up)))
 stage
@@ -13,19 +14,22 @@ crowd() { x "$C" "cd /srv; ulimit -n 65536; setsid node client.js $b $1 $2 $3 $4
 result() { x "$C" "cat /srv/$1 2>/dev/null || echo '{}'"; }
 until_json() { local i; for ((i = 0; i < $3; i++)); do result "$1" | jq -e "$2" >/dev/null && return 0; sleep 0.5; done; return 1; }
 
-failed=0
+failed=0 rounds=0
 bad() { say "FAIL $*"; failed=$((failed + 1)); }
-for ((t = 1; t <= trials; t++)); do
-  say "--- split $t of $n connections: $down down, $up up, $idle idle, $size bytes each"
+for ((t = 0; t <= trials; t++)); do
+  say "--- round $t of $n connections: $down down, $up up, $idle idle, $size bytes each"
   x "$S" ": >/srv/acted"
+  rounds=$((rounds + 1))
   pid=$(crowd "$down" "$up" "$idle" "$size" "r$t")
   until_json "r$t" ".open == $n" 60 || { bad "only $(result "r$t" | jq -c '{open, failed: .failed[:3]}') opened"; break; }
   sleep "${BEFORE:-2}"
-  split_off 2 "copy-$t" "10.64.200.$t"
-  so=$(connections "$S"); ko=$(connections "$K"); done=$(result "r$t" | jq .ok)
-  cl=$(x "$C" "ss -Htn state established dport = :443 | wc -l")
-  say "after it: original $so + copy $ko sockets for the client's $cl; $done of $n were finished"
-  [ "$done" -lt $((n / 10)) ] || bad "too many had finished for this to be a split under load: raise TOTAL_MB"
+  if [ "$t" != 0 ]; then
+    split_off 2 "copy-$t" "10.64.200.$t"
+    so=$(connections "$S"); ko=$(connections "$K"); done=$(result "r$t" | jq .ok)
+    cl=$(x "$C" "ss -Htn state established dport = :443 | wc -l")
+    say "after it: original $so + copy $ko sockets for the client's $cl; $done of $n were finished"
+    [ "$done" -lt $((n / 10)) ] || bad "too many had finished for this to be a split under load: raise TOTAL_MB"
+  fi
   x "$C" "kill -USR2 $pid"; crowd 20 0 0 100000 "n$t" >/dev/null
   until_json "r$t" .done 160 || bad "the crowd did not finish"
   until_json "n$t" .done 40 || bad "the new clients did not finish"
@@ -34,13 +38,13 @@ for ((t = 1; t <= trials; t++)); do
     "crowd: \(.ok) of \(.wanted) right, failed \(.failed | length) \(.failed[:3]); longest silence of a download ms: median \(.silences | q(.5)), p99 \(.silences | q(.99)), worst \(.silences | max); idle ones answered in ms: median \(.waits | q(.5)), worst \(.waits | max)"' "$out/crowd-$t.json"
   [ "$(jq '.ok == .wanted' "$out/crowd-$t.json")" = true ] || bad "crowd"
   [ "$(result "n$t" | jq '.ok == .wanted')" = true ] || bad "new clients: $(result "n$t")"
-  { x "$S" "cat /srv/acted"; x "$K" "cat /srv/acted"; } | sort -u > "$out/acted-$t.txt"
+  { x "$S" "cat /srv/acted"; [ -z "$K" ] || x "$K" "cat /srv/acted"; } | sort -u > "$out/acted-$t.txt"
   twice=$(cut -d' ' -f1 "$out/acted-$t.txt" | sort | uniq -d | wc -l)
   new=$(result "n$t" | jq -r .run)
   say "requests acted on by both machines: $twice; new clients: original $(grep -c "^$new-.* server$" "$out/acted-$t.txt" || true), copy $(grep -c "^$new-.* copy" "$out/acted-$t.txt" || true)"
   [ "$twice" = 0 ] || bad "$twice requests were acted on twice"
-  unsplit 2
+  [ -z "$K" ] || unsplit 2
   [ "$failed" = 0 ] || break
 done
-audit $((trials * (n + 20))) || failed=$((failed + 1))
+audit $((rounds * (n + 20))) || failed=$((failed + 1))
 [ "$failed" = 0 ] && say "PASS: $trials splits of $n connections" || { say "FAILED: $failed"; exit 1; }

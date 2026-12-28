@@ -26,6 +26,7 @@ fork() {
   copy=$(vx disk copy "$disk" --name "$2-boot" --json | jq -r .id); vx disk wait "$copy" >/dev/null 2>&1
   t+=("$(now)"); M=$(vx machine create "$copy" --point "$point" --name "$2" --net "eth0=$NET:$3" --wait --json 2>/dev/null | jq -r .id)
   t+=("$(now)"); say "fork ms: capture $((t[1] - t[0])), point ready $((t[2] - t[1])), disk copy $((t[3] - t[2])), start $((t[4] - t[3]))"
+  [ -n "$M" ]
 }
 serve() { # serve MACHINE BURN
   put "$1" guest/server.js /srv/server.js
@@ -69,16 +70,31 @@ diagnose() {
   for m in "$C" "$B" "$S" "$K"; do [ -n "$m" ] && { echo "== $m"; x "$m" "ip -d -s addr; ip rule; ip route show table all; nft list ruleset | cut -c1-400 | head -150; ss -tinm | head -200; nstat -az | grep -E 'Retrans|Reset|PAWS|InErr|Overflow|Drop'; free -m; cat /srv/log /tmp/c.err 2>/dev/null"; }; done > "$out/state.txt" 2>&1
   x "$C" "pkill tcpdump; true"
 }
+# warm MACHINE: a point taken for nothing but its memory being saved. The one that counts, taken
+# while clients wait, then has only what changed since to save.
+warm() { local p; p=$(vx machine capture "$1" --name "warm-$(now)" --json | jq -r .id); vx point wait "$p" >/dev/null 2>&1; WARM+=("$p"); }
+# quiet MACHINE: until its server has read all it was sent, seen three times in a row. What it has not
+# read when it is forked, both machines would act on.
+quiet() {
+  x "$1" 'z=0; for i in $(seq 250); do
+    if ss -Htn state established sport = :443 | awk "\$1 > 0 { exit 1 }"; then z=$((z + 1)); [ $z = 3 ] && exit 0; else z=0; fi; sleep 0.02; done; exit 1'
+}
 # split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections
 split_off() {
-  local held t
+  local t0 t1 t2 moving; WARM=()
   bal add "$1" "$3"
-  held=$(now); t=$(bal hold 1 "${DRAIN:-50}"); say "moving $t connections, chosen and drained in $(( $(now) - held )) ms"
+  t0=$(now); for _ in $(seq "${WARMUPS:-2}"); do warm "$S"; done
+  t1=$(now)
+  if [ -z "${NO_DRAIN:-}" ]; then
+    bal drain 1; quiet "$S" || { bal release; say "the server never caught up with its clients: not split"; return 1; }
+  fi
+  t2=$(now); moving=$(bal hold 1)
   [ -z "${CONTROL:-}" ] || { bal unsafe; say "control: nothing is held and ownership is not enforced"; }
   fork "$S" "$2" "$3" || { bal release; return 1; }; K=$M
   bal commit "$1" "1,$1"
-  say "connections held for $(( $(now) - held )) ms"
+  say "moved $moving connections: warmed up $((t1 - t0)) ms, drained $((t2 - t1)) ms, held $(( $(now) - t2 )) ms"
   bal retire
+  for p in "${WARM[@]}"; do vx point remove "$p" >/dev/null 2>&1 || true; done
 }
 unsplit() { # unsplit N: forgets the copy, once its connections have ended
   bal remove "$1" 1

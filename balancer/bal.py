@@ -3,9 +3,11 @@
 
   bal.py setup ADDRESS VIP BACKEND     serve ADDRESS:443 from backend 1
   bal.py add N BACKEND                 a tunnel to backend N, with no connections yet
-  bal.py hold FROM DRAIN_MS            hold half of FROM's connections: first what comes in, then everything
+  bal.py drain FROM                    let nothing new be asked of FROM: data to it is dropped, for the
+                                       clients' TCP to send again, and what only acknowledges passes
+  bal.py hold FROM                     hold half of FROM's connections, both ways
   bal.py commit N 1,2                  the held connections are N's; new ones are spread over 1,2
-  bal.py release                       give the held connections back to who had them
+  bal.py release                       call it off: nothing is held or drained any more
   bal.py retire                        make every backend's duplicate sockets speak, so that they are reset
   bal.py remove N 1                    forget backend N; new connections are spread over 1
   bal.py unsafe                        for the control experiment: enforce nothing
@@ -57,16 +59,18 @@ def setup(address, vip, backend):
     nft(f"""table {T} {{
   map owner {{ type ipv4_addr . inet_service : mark; size 262144; flags dynamic,timeout; timeout 1h; }}
   set closed {{ type ipv4_addr . inet_service; size 262144; flags dynamic,timeout; timeout 1h; }}
-  set held_in {{ type ipv4_addr . inet_service; }}
+  set draining {{ type mark; }}
   set held {{ type ipv4_addr . inet_service; }}
   map tunnels {{ type ifname : verdict; }}
   chain fresh {{ meta mark set 1; }}
+  chain data {{ {"; ".join(f"tcp doff {d} ip length > {20 + 4 * d} drop" for d in range(5, 16))}; }}
   chain steer {{
-    {IN} @held_in drop
+    {IN} @held drop
     meta mark set {IN} map @owner
     tcp flags & (fin | syn | rst | ack) == syn delete @closed {{ {IN} }}
     meta mark 0 tcp flags & (fin | syn | rst | ack) == syn jump fresh
     meta mark 0 drop
+    meta mark @draining jump data
     update @owner {{ {IN} : meta mark }}
     tcp flags & (fin | rst) != 0 add @closed {{ {IN} }}
     ip daddr set {vip}
@@ -79,15 +83,17 @@ def setup(address, vip, backend):
     os.makedirs("/run/bal", exist_ok=True); open("/run/bal/vip", "w").write(vip)
     tunnel(1, backend)
 
-def hold(source, drain_ms):
+def drain(source): nft(f"add element {T} draining {{ {source} }}\n")
+
+def hold(source):
     closed = {k for k, _ in elements("closed")}
     mine = sorted(k for k, owner in elements("owner", "map") if owner == int(source) and k not in closed)
     half = mine[1::2]
     if not half: sys.exit("nothing to move")
-    nft(f"add element {T} held_in {{ {keys(half)} }}\n")
-    time.sleep(int(drain_ms) / 1000)
     nft(f"add element {T} held {{ {keys(half)} }}\n")
     print(len(half), "of", len(mine))
+
+RELEASE = f"flush set {T} held\nflush set {T} draining\n"
 
 def commit(n, backends):
     held = [k for k, _ in elements("held")]
@@ -95,7 +101,7 @@ def commit(n, backends):
     moved = ", ".join(f"{a} . {p} {timeout} : {n}" for a, p in held)
     # One transaction: at no instant do two backends, or none, own a connection.
     nft(f"delete element {T} owner {{ {keys(held)} }}\nadd element {T} owner {{ {moved} }}\n"
-        f"flush set {T} held\nflush set {T} held_in\n" + fresh(backends))
+        + RELEASE + fresh(backends))
 
 def retire(rounds="4"):
     """A duplicate socket is reset when it speaks. One that is idle is made to speak: a segment far
@@ -128,9 +134,9 @@ def remove(n, backends):
 
 def unsafe():
     nft("".join(f"flush chain {T} from{n}\nadd rule {T} from{n} ip ttl set {40 + n}\n" for n in (1, 2))
-        + f"flush set {T} held_in\n")
+        + f"flush chain {T} data\n")
 
 if __name__ == "__main__":
     name, args = sys.argv[1], sys.argv[2:]
-    {"setup": setup, "add": lambda n, a: tunnel(int(n), a), "hold": hold, "commit": commit, "retire": retire,
-     "release": lambda: nft(f"flush set {T} held\nflush set {T} held_in\n"), "remove": remove, "unsafe": unsafe}[name](*args)
+    {"setup": setup, "add": lambda n, a: tunnel(int(n), a), "drain": drain, "hold": hold, "commit": commit, "retire": retire,
+     "release": lambda: nft(RELEASE), "remove": remove, "unsafe": unsafe}[name](*args)
