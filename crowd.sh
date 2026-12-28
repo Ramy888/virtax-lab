@@ -28,7 +28,7 @@ for ((t = 0; t <= trials; t++)); do
     so=$(connections "$S"); ko=$(connections "$K"); done=$(result "r$t" | jq .ok)
     cl=$(x "$C" "ss -Htn state established dport = :443 | wc -l")
     say "after it: original $so + copy $ko sockets for the client's $cl; $done of $n were finished"
-    [ "$done" -lt $((n / 10)) ] || bad "too many had finished for this to be a split under load: raise TOTAL_MB"
+    [ "$(result "r$t" | jq '.silences | length')" -lt $((down / 10)) ] || bad "too many had finished for this to be a split under load: raise TOTAL_MB"
   fi
   x "$C" "kill -USR2 $pid"; crowd 20 0 0 100000 "n$t" >/dev/null
   until_json "r$t" .done 160 || bad "the crowd did not finish"

@@ -59,7 +59,7 @@ stage() {
   say "client $c, balancer $b, server $s"
   x "$S" "ip addr add $VIP/32 dev lo; ip link add t0 type ipip remote $b; ip link set t0 mtu 1400 up
     sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.t0.rp_filter=0 net.core.somaxconn=4096 net.ipv4.tcp_max_syn_backlog=4096
-    sysctl -qw net.ipv4.tcp_rmem="4096 65536 131072" net.ipv4.tcp_rto_max_ms=1000
+    sysctl -qw net.ipv4.tcp_rmem='4096 65536 131072' net.ipv4.tcp_rto_max_ms=1000
     ip rule add from $VIP lookup 100 priority 100; ip route add default dev t0 table 100"
   serve "$S" "${BURN:-4000}"
   x "$S" "cat /srv/cert.pem" > "$out/cert.pem"; x "$C" "mkdir -p /srv"; put "$C" "$out/cert.pem" /srv/cert.pem
