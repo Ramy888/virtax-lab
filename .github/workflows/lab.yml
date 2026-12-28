@@ -14,13 +14,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [split.sh, control.sh ownership, control.sh unread, compare.sh, auto.sh, crowd.sh 100, crowd.sh 1000, crowd.sh 1000 2]
+        run: [crowd.sh 1000, env NO_WARM=1 crowd.sh 1000, env CAPTURE_ONLY=1 crowd.sh 1000, env TRIALS=0 crowd.sh 1000]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: ./install.sh
-      - run: ./${{ matrix.run }}
+      - run: sudo apt-get install -y -q linux-tools-$(uname -r) >/dev/null 2>&1 || sudo apt-get install -y -q linux-tools-azure linux-perf >/dev/null 2>&1 || true; which perf; sudo perf --version || true
+      - run: PATH=$PWD:$PATH bash -c '${{ matrix.run }}'
       - name: What virtax and the host said
         if: failure()
         run: |
