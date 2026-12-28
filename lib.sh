@@ -29,9 +29,9 @@ fork() {
   [ -n "$M" ]
 }
 serve() { # serve MACHINE BURN
-  put "$1" guest/server.js /srv/server.js
+  put "$1" guest/server.js /srv/server.js; put "$1" guest/own.py /srv/own.py; x "$1" "apk add -q --no-progress python3"
   x "$1" "cd /srv && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=vip.test -addext subjectAltName=DNS:vip.test 2>/dev/null
-    ulimit -n 65536; BURN=$2 setsid node server.js >/srv/log 2>&1 </dev/null & sleep 2; ss -ltn | grep -q :443"
+    ulimit -n 65536; BURN=$2 setsid node server.js >/srv/log 2>&1 </dev/null & sleep 2; pidof node > /srv/pid; ss -ltn | grep -q :443"
 }
 # get CLIENT TAG LOCALPORT KEY BYTES CONNECT_TO: starts one download, no retries
 get() {
@@ -49,8 +49,7 @@ check() {
 
 # stage: a client, a balancer and a busy server. Sets C B S and c b s.
 # client -> balancer (its own address, port 443) -> IPIP tunnel -> server or a copy of it, all holding $VIP.
-# The server's receive buffers are kept small, as whatever is in them has to be read before a fork, and
-# its retransmissions close together, as they are what ends a client's wait after one.
+# The server's retransmissions are kept close together: they are what ends a client's wait after a split.
 stage() {
   network lab; image
   MEMORY=1G machine client; C=$M; c=$(address "$C")
@@ -59,7 +58,7 @@ stage() {
   say "client $c, balancer $b, server $s"
   x "$S" "ip addr add $VIP/32 dev lo; ip link add t0 type ipip remote $b; ip link set t0 mtu 1400 up
     sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.t0.rp_filter=0 net.core.somaxconn=4096 net.ipv4.tcp_max_syn_backlog=4096
-    sysctl -qw net.ipv4.tcp_rmem='4096 65536 131072' net.ipv4.tcp_rto_max_ms=1000
+    sysctl -qw net.ipv4.tcp_rto_max_ms=1000
     ip rule add from $VIP lookup 100 priority 100; ip route add default dev t0 table 100"
   serve "$S" "${BURN:-4000}"
   x "$S" "cat /srv/cert.pem" > "$out/cert.pem"; x "$C" "mkdir -p /srv"; put "$C" "$out/cert.pem" /srv/cert.pem
@@ -76,33 +75,25 @@ diagnose() {
 # warm MACHINE: a point taken for nothing but its memory being saved. The one that counts, taken
 # while clients wait, then has only what changed since to save.
 warm() { local p; p=$(vx machine capture "$1" --name "warm-$(now)" --json | jq -r .id); vx point wait "$p" >/dev/null 2>&1; WARM+=("$p"); }
-# quiet MACHINE: until its server has read all it was sent, seen three times in a row. What it has not
-# read when it is forked, both machines would act on.
-quiet() {
-  x "$1" 'z=0; n=0; end=$(($(date +%s) + 10)); while [ $(date +%s) -lt $end ]; do
-    now=$(ss -Htn state established sport = :443 | awk "\$1 > 0 { n++; s += \$1 } END { print n + 0, s + 0 }")
-    [ $((n % 10)) = 0 ] && echo "$(cut -d" " -f1 /proc/uptime)s: $now"; n=$((n + 1))
-    if [ "$now" = "0 0" ]; then z=$((z + 1)); [ $z = 3 ] && exit 0; else z=0; fi; sleep 0.02; done; exit 1' > "$out/drain-$(now).txt"
-}
-# split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections
+own() { x "$1" "python3 /srv/own.py $2 \$(cat /srv/pid)"; }
+# split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections.
+# The server is stopped from just before the capture until the copy has its half, so that until then
+# everything can still be called off.
 split_off() {
-  local t0 t1 t2 moving; WARM=()
+  local t0 t1 t2 dropped; WARM=()
   bal add "$1" "$3"
-  t0=$(now); [ -n "${NO_WARM:-}" ] || warm "$S"
-  t1=$(now)
-  if [ -z "${NO_DRAIN:-}" ]; then
-    bal drain 1; quiet "$S" || { bal release; say "the server never caught up with its clients: not split"; return 1; }
-    say "read everything after $(( $(now) - t1 )) ms; unread sockets and bytes: $(awk '{ printf "%s%s/%s", (NR > 1 ? ", " : ""), $2, $3 }' "$(ls -t "$out"/drain-*.txt | head -1)")"
-    # What was written meanwhile is saved now, while downloads still flow. Nothing new came in, so the
-    # server is still quiet after it.
-    [ -n "${NO_WARM:-}" ] || warm "$S"
-  fi
-  t2=$(now); moving=$(bal hold 1)
-  [ -z "${CONTROL:-}" ] || { bal unsafe; say "control: nothing is held and ownership is not enforced"; }
-  fork "$S" "$2" "$3" || { bal release; return 1; }; K=$M
-  bal commit "$1" "1,$1"
-  say "moved $moving connections: warmed up $((t1 - t0)) ms, drained $((t2 - t1)) ms, held $(( $(now) - t2 )) ms"
-  bal retire
+  t0=$(now); [ -n "${NO_WARM:-}" ] || { warm "$S"; warm "$S"; }
+  t1=$(now); bal hold 1 > "$out/moved.txt"
+  if [ -n "${CONTROL:-}" ]; then bal unsafe; say "control: nothing is held and ownership is not enforced"; fi
+  t2=$(now)
+  [ -n "${NO_OWN:-}" ] || vx machine exec "$S" --input -- sh -c 'python3 /srv/own.py stop $(cat /srv/pid)' < "$out/moved.txt"
+  if ! fork "$S" "$2" "$3"; then own "$S" go; bal release; return 1; fi
+  K=$M
+  if [ -z "${NO_OWN:-}" ]; then
+    dropped="the copy let go of $(own "$K" keep)"; bal commit "$1" "1,$1"
+    dropped="$dropped, the original of $(own "$S" drop)"
+  else bal commit "$1" "1,$1"; dropped="nobody let go of anything"; fi
+  say "moved $(wc -l < "$out/moved.txt") connections: warmed up $((t1 - t0)) ms, held $(( $(now) - t1 )) ms, server stopped $(( $(now) - t2 )) ms; $dropped"
   for p in "${WARM[@]}"; do vx point remove "$p" >/dev/null 2>&1 || true; done
 }
 unsplit() { # unsplit N: forgets the copy, once its connections have ended

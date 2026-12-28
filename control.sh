@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Each test with the rule it tests taken away. It passes only if the test notices, for the right reason.
 #   control.sh ownership   nothing is held, and both machines may speak
-#   control.sh drain       the server is forked with requests it has not read
+#   control.sh unread      both machines keep every connection, with the requests not read yet
 set -uo pipefail
 case $1 in
   ownership) CONTROL=1 TRIALS=1 WAIT=8 ./split.sh; status=$?; reason='^capture: .* [1-9][0-9]* late packets' ;;
-  drain) NO_DRAIN=1 NO_WARM=1 BEFORE=0 TRIALS=1 ./crowd.sh 1000; status=$?; reason='FAIL [1-9][0-9]* requests were acted on twice' ;;
+  unread) NO_OWN=1 NO_WARM=1 BEFORE=0 TRIALS=1 ./crowd.sh 1000; status=$?; reason='FAIL [1-9][0-9]* requests were acted on twice' ;;
 esac > out-control.log
 cat out-control.log
 [ "$status" != 0 ] || { echo "the test did not notice"; exit 1; }
