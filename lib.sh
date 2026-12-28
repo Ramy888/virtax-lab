@@ -17,15 +17,15 @@ machine() {
   M=$(vx machine create "$disk" --name "$name" --memory "${MEMORY:-512M}" --net "eth0=$NET" "$@" --wait --json -- sleep infinity | jq -r .id)
   x "$M" "apk add -q --no-progress iproute2 iproute2-ss nftables tcpdump curl openssl"
 }
-# fork SOURCE NAME ADDRESS: sets M and the times it took
+# fork SOURCE NAME ADDRESS: sets M, and says where the time went
 fork() {
-  local t0 t1 t2 point disk copy
-  t0=$(now); point=$(vx machine capture "$1" --name "$2-point" --json | jq -r .id); t1=$(now)
-  vx point wait "$point" >/dev/null
-  disk=$(vx point get "$point" --json | jq -r '.disks[] | select(.name == "boot") | .disk')
-  copy=$(vx disk copy "$disk" --name "$2-boot" --json | jq -r .id); vx disk wait "$copy" >/dev/null
-  M=$(vx machine create "$copy" --point "$point" --name "$2" --net "eth0=$NET:$3" --wait --json | jq -r .id); t2=$(now)
-  say "forked $2 at $3: capture $((t1 - t0)) ms, running after $((t2 - t0)) ms (vx calls included)"
+  local t=() point disk copy
+  t+=("$(now)"); point=$(vx machine capture "$1" --name "$2-point" --json | jq -r .id)
+  t+=("$(now)"); vx point wait "$point" >/dev/null 2>&1
+  t+=("$(now)"); disk=$(vx point get "$point" --json | jq -r '.disks[] | select(.name == "boot") | .disk')
+  copy=$(vx disk copy "$disk" --name "$2-boot" --json | jq -r .id); vx disk wait "$copy" >/dev/null 2>&1
+  t+=("$(now)"); M=$(vx machine create "$copy" --point "$point" --name "$2" --net "eth0=$NET:$3" --wait --json 2>/dev/null | jq -r .id)
+  t+=("$(now)"); say "fork ms: capture $((t[1] - t[0])), point ready $((t[2] - t[1])), disk copy $((t[3] - t[2])), start $((t[4] - t[3]))"
 }
 serve() { # serve MACHINE BURN
   put "$1" guest/server.js /srv/server.js
@@ -71,9 +71,9 @@ diagnose() {
 }
 # split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections
 split_off() {
-  local held
+  local held t
   bal add "$1" "$3"
-  held=$(now); say "moving $(bal hold 1 "${DRAIN:-50}") connections"
+  held=$(now); t=$(bal hold 1 "${DRAIN:-50}"); say "moving $t connections, chosen and drained in $(( $(now) - held )) ms"
   [ -z "${CONTROL:-}" ] || { bal unsafe; say "control: nothing is held and ownership is not enforced"; }
   fork "$S" "$2" "$3" || { bal release; return 1; }; K=$M
   bal commit "$1" "1,$1"
@@ -85,20 +85,21 @@ unsplit() { # unsplit N: forgets the copy, once its connections have ended
   vx machine stop "$K" --force --wait >/dev/null; vx machine remove "$K" --disks all >/dev/null; K=
 }
 connections() { x "$1" "ss -Htn state established sport = :443 | wc -l"; }
-# audit: what the client's own capture says. One SYN per connection, no reset, and once a copy
-# (TTL 42) has spoken on a connection, never again the original (TTL 41).
+# audit EXPECTED: what the client's own capture says. Exactly EXPECTED connections were ever opened (a
+# port used again later has another first sequence number; a repeated SYN has the same), no reset, and
+# once a copy (TTL 42) has spoken on a connection, never again the original (TTL 41).
 audit() {
-  x "$C" "pkill tcpdump; sleep 1; cat /tmp/c.err; tcpdump -nn -v -r /tmp/c.pcap 2>/dev/null" > "$out/client.txt"
+  x "$C" "pkill tcpdump; sleep 1; cat /tmp/c.err; tcpdump -nn -S -v -r /tmp/c.pcap 2>/dev/null" > "$out/client.txt"
   grep -E 'dropped by kernel' "$out/client.txt" || true
-  awk -v b="$b" '
+  awk -v b="$b" -v expected="$1" '
     /^[0-9:.]+ IP/ { ttl = $0; sub(/.*ttl /, "", ttl); sub(/,.*/, "", ttl); next }
     / > / { from = $1; to = $3; sub(/:$/, "", to); flags = $0; sub(/.*Flags \[/, "", flags); sub(/\].*/, "", flags)
       if (index(from, b ".443") == 1) { packets++
         if (flags ~ /R/) reset++
-        if (ttl == 42) { copy++; seen[to] = 1 } else if (ttl == 41) { if (to in seen) late++ } else other++ }
-      else if (flags ~ /S/) syn[from]++ }
-    END { for (k in syn) { n++; if (syn[k] > 1) again++ }
-      for (k in seen) moved++
-      printf "capture: %d connections, %d opened twice, %d served by a copy, %d packets from the balancer (%d from copies), %d resets, %d late packets from the original, %d of unknown origin\n", n, again, moved, packets, copy, reset, late, other
-      exit (n == 0 || again || reset || late || other) }' "$out/client.txt"
+        if (ttl == 42) { copy++; if (!(to in seen)) moved++; seen[to] = 1 }
+        else if (ttl == 41) { if (to in seen) late++ } else other++ }
+      else if (flags ~ /S/) { seq = $0; sub(/.*seq /, "", seq); sub(/,.*/, "", seq)
+        if (!((from, seq) in syn)) { syn[from, seq] = 1; n++; delete seen[from] } } }
+    END { printf "capture: %d connections opened, %d expected, %d served by a copy, %d packets from the balancer (%d from copies), %d resets, %d late packets from the original, %d of unknown origin\n", n, expected, moved, packets, copy, reset, late, other
+      exit (n != expected || reset || late || other) }' "$out/client.txt"
 }

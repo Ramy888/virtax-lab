@@ -14,11 +14,11 @@ for ((t = 1; t <= trials; t++)); do
   for ((i = 0; i < streams; i++)); do keys[i]=$(openssl rand -hex 16); get "$C" "$t-$i" $((base + i)) "${keys[i]}" "$bytes" "$b"; done
   sleep 3
   split_off 2 "copy-$t" "10.64.200.$t"
-  sleep 1; say "open now: original $(connections "$S"), copy $(connections "$K")"
+  say "open now: original $(connections "$S"), copy $(connections "$K")"
   for ((i = 0; i < streams; i++)); do check "$C" "$t-$i" "${keys[i]}" "$bytes" "${WAIT:-60}" || failed=$((failed + 1)); done
   x "$B" "nft list counters table ip split | grep packets"
   unsplit 2
   [ "$failed" = 0 ] || break
 done
-audit || failed=$((failed + 1))
+audit $((trials * streams)) || failed=$((failed + 1))
 [ "$failed" = 0 ] && say "PASS: $trials splits" || { say "FAILED: $failed"; exit 1; }

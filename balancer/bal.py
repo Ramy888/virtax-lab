@@ -97,23 +97,27 @@ def commit(n, backends):
     nft(f"delete element {T} owner {{ {keys(held)} }}\nadd element {T} owner {{ {moved} }}\n"
         f"flush set {T} held\nflush set {T} held_in\n" + fresh(backends))
 
-def retire():
+def retire(rounds="4"):
     """A duplicate socket is reset when it speaks. One that is idle is made to speak: a segment far
-    outside its window has to be answered with an ACK, whatever its sequence numbers are."""
+    outside its window has to be answered with an ACK, whatever its sequence numbers are. Said more
+    than once, as a copy that has just started may not hear the first, and Linux answers a socket's
+    stray segments at most twice a second."""
     vip = socket.inet_aton(open("/run/bal/vip").read())
-    owners = list(elements("owner", "map"))
-    for (dev, _) in [(d, None) for d in os.listdir("/sys/class/net") if d[0] == "b" and d[1:].isdigit()]:
-        s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
-        for (client, port), owner in owners:
-            if owner == int(dev[1:]): continue
-            source = socket.inet_aton(client)
-            tcp = struct.pack("!HHIIBBHHH", port, 443, random.getrandbits(32), random.getrandbits(32), 5 << 4, 0x10, 512, 0, 0)
-            words = struct.unpack("!16H", source + vip + struct.pack("!BBH", 0, 6, len(tcp)) + tcp)
-            total = sum(words); total = (total & 0xffff) + (total >> 16); total = (total & 0xffff) + (total >> 16)
-            tcp = tcp[:16] + struct.pack("!H", ~total & 0xffff) + tcp[18:]
-            s.sendto(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, 0, 0, 64, 6, 0, source, vip) + tcp, (socket.inet_ntoa(vip), 0))
-        s.close()
+    for again in range(int(rounds)):
+        if again: time.sleep(0.6)
+        owners = list(elements("owner", "map"))
+        for dev in (d for d in os.listdir("/sys/class/net") if d[0] == "b" and d[1:].isdigit()):
+            with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+                for (client, port), owner in owners:
+                    if owner != int(dev[1:]): s.sendto(stray(socket.inet_aton(client), port, vip), (socket.inet_ntoa(vip), 0))
+
+def stray(source, port, vip):
+    tcp = struct.pack("!HHIIBBHHH", port, 443, random.getrandbits(32), random.getrandbits(32), 5 << 4, 0x10, 512, 0, 0)
+    total = sum(struct.unpack("!16H", source + vip + struct.pack("!BBH", 0, 6, len(tcp)) + tcp))
+    total = (total & 0xffff) + (total >> 16); total = (total & 0xffff) + (total >> 16)
+    tcp = tcp[:16] + struct.pack("!H", ~total & 0xffff) + tcp[18:]
+    return struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, 0, 0, 64, 6, 0, source, vip) + tcp
 
 def remove(n, backends):
     gone = [k for k, owner in elements("owner", "map") if owner == int(n)]
@@ -124,7 +128,7 @@ def remove(n, backends):
 
 def unsafe():
     nft("".join(f"flush chain {T} from{n}\nadd rule {T} from{n} ip ttl set {40 + n}\n" for n in (1, 2))
-        + f"flush set {T} held\nflush set {T} held_in\n")
+        + f"flush set {T} held_in\n")
 
 if __name__ == "__main__":
     name, args = sys.argv[1], sys.argv[2:]

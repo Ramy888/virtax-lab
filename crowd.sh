@@ -5,7 +5,7 @@ set -euo pipefail
 . ./lib.sh
 n=${1:-100} trials=${TRIALS:-3}
 up=$((n / 5)) idle=$((n / 5)); down=$((n - up - idle))
-size=$((${TOTAL_MB:-600} * 1048576 / (down + up)))
+size=$((${TOTAL_MB:-900} * 1048576 / (down + up)))
 stage
 trap diagnose EXIT
 put "$C" guest/client.js /srv/client.js
@@ -20,11 +20,12 @@ for ((t = 1; t <= trials; t++)); do
   x "$S" ": >/srv/acted"
   pid=$(crowd "$down" "$up" "$idle" "$size" "r$t")
   until_json "r$t" ".open == $n" 60 || { bad "only $(result "r$t" | jq -c '{open, failed: .failed[:3]}') opened"; break; }
-  sleep 1; say "open: $(connections "$S"), finished: $(result "r$t" | jq .ok)"
+  sleep "${BEFORE:-2}"
   split_off 2 "copy-$t" "10.64.200.$t"
-  sleep 1
-  so=$(connections "$S"); ko=$(connections "$K"); cl=$(x "$C" "ss -Htn state established dport = :443 | wc -l")
-  say "one second later: original $so + copy $ko sockets, for $cl connections the client has open"
+  so=$(connections "$S"); ko=$(connections "$K"); done=$(result "r$t" | jq .ok)
+  cl=$(x "$C" "ss -Htn state established dport = :443 | wc -l")
+  say "after it: original $so + copy $ko sockets for the client's $cl; $done of $n were finished"
+  [ "$done" -lt $((n / 10)) ] || bad "too many had finished for this to be a split under load: raise TOTAL_MB"
   x "$C" "kill -USR2 $pid"; crowd 20 0 0 100000 "n$t" >/dev/null
   until_json "r$t" .done 160 || bad "the crowd did not finish"
   until_json "n$t" .done 40 || bad "the new clients did not finish"
@@ -41,5 +42,5 @@ for ((t = 1; t <= trials; t++)); do
   unsplit 2
   [ "$failed" = 0 ] || break
 done
-audit || failed=$((failed + 1))
+audit $((trials * (n + 20))) || failed=$((failed + 1))
 [ "$failed" = 0 ] && say "PASS: $trials splits of $n connections" || { say "FAILED: $failed"; exit 1; }
