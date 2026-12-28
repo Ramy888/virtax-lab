@@ -49,6 +49,8 @@ check() {
 
 # stage: a client, a balancer and a busy server. Sets C B S and c b s.
 # client -> balancer (its own address, port 443) -> IPIP tunnel -> server or a copy of it, all holding $VIP.
+# The server's receive buffers are kept small, as whatever is in them has to be read before a fork, and
+# its retransmissions close together, as they are what ends a client's wait after one.
 stage() {
   network lab; image
   MEMORY=1G machine client; C=$M; c=$(address "$C")
@@ -57,6 +59,7 @@ stage() {
   say "client $c, balancer $b, server $s"
   x "$S" "ip addr add $VIP/32 dev lo; ip link add t0 type ipip remote $b; ip link set t0 mtu 1400 up
     sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.t0.rp_filter=0 net.core.somaxconn=4096 net.ipv4.tcp_max_syn_backlog=4096
+    sysctl -qw net.ipv4.tcp_rmem="4096 65536 131072" net.ipv4.tcp_rto_max_ms=1000
     ip rule add from $VIP lookup 100 priority 100; ip route add default dev t0 table 100"
   serve "$S" "${BURN:-4000}"
   x "$S" "cat /srv/cert.pem" > "$out/cert.pem"; x "$C" "mkdir -p /srv"; put "$C" "$out/cert.pem" /srv/cert.pem
@@ -76,17 +79,21 @@ warm() { local p; p=$(vx machine capture "$1" --name "warm-$(now)" --json | jq -
 # quiet MACHINE: until its server has read all it was sent, seen three times in a row. What it has not
 # read when it is forked, both machines would act on.
 quiet() {
-  x "$1" 'z=0; for i in $(seq 250); do
-    if ss -Htn state established sport = :443 | awk "\$1 > 0 { exit 1 }"; then z=$((z + 1)); [ $z = 3 ] && exit 0; else z=0; fi; sleep 0.02; done; exit 1'
+  x "$1" 'z=0; end=$(($(date +%s) + 10)); while [ $(date +%s) -lt $end ]; do
+    if ss -Htn state established sport = :443 | awk "\$1 > 0 { exit 1 }"; then z=$((z + 1)); [ $z = 3 ] && exit 0; else z=0; fi; sleep 0.02; done
+    echo "unread: $(ss -Htn state established sport = :443 | awk "\$1 > 0 { n++; s += \$1 } END { print n + 0, \"sockets,\", s + 0, \"bytes\" }")"; exit 1'
 }
 # split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections
 split_off() {
   local t0 t1 t2 moving; WARM=()
   bal add "$1" "$3"
-  t0=$(now); for _ in $(seq "${WARMUPS:-2}"); do warm "$S"; done
+  t0=$(now); [ -n "${NO_WARM:-}" ] || warm "$S"
   t1=$(now)
   if [ -z "${NO_DRAIN:-}" ]; then
     bal drain 1; quiet "$S" || { bal release; say "the server never caught up with its clients: not split"; return 1; }
+    # What was written meanwhile is saved now, while downloads still flow. Nothing new came in, so the
+    # server is still quiet after it.
+    [ -n "${NO_WARM:-}" ] || warm "$S"
   fi
   t2=$(now); moving=$(bal hold 1)
   [ -z "${CONTROL:-}" ] || { bal unsafe; say "control: nothing is held and ownership is not enforced"; }

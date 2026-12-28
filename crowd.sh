@@ -24,7 +24,7 @@ for ((t = 0; t <= trials; t++)); do
   until_json "r$t" ".open == $n" 60 || { bad "only $(result "r$t" | jq -c '{open, failed: .failed[:3]}') opened"; break; }
   sleep "${BEFORE:-2}"
   if [ "$t" != 0 ]; then
-    split_off 2 "copy-$t" "10.64.200.$t"
+    split_off 2 "copy-$t" "10.64.200.$t" || { bad "no split"; break; }
     so=$(connections "$S"); ko=$(connections "$K"); done=$(result "r$t" | jq .ok)
     cl=$(x "$C" "ss -Htn state established dport = :443 | wc -l")
     say "after it: original $so + copy $ko sockets for the client's $cl; $done of $n were finished"
