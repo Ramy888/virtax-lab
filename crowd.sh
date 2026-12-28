@@ -13,7 +13,7 @@ put "$C" guest/client.js /srv/client.js
 put "$S" sample.py /srv/sample.py; x "$S" "setsid python3 /srv/sample.py guest >/run/sample 2>&1 </dev/null & true"
 sudo python3 sample.py host > "$out/host.txt" 2>&1 & sampler=$!
 lscpu > "$out/cpu.txt"
-trap 'sudo pkill -P $sampler; sudo rm -f "$out"/perf-*.data; x "$S" "cat /run/sample" > "$out/guest-server.txt"; diagnose' EXIT
+trap 'sudo pkill -P $sampler; sudo rm -f "$out"/perf-*.data; x "$S" "cat /run/sample" > "$out/guest-server.txt"; x "$S" "cat /run/node" > "$out/node-server.txt"; x "$S" "cat /run/profile" > "$out/profile.txt"; diagnose' EXIT
 
 failed=0 rounds=0
 bad() { say "FAIL $*"; failed=$((failed + 1)); }
@@ -24,9 +24,9 @@ for ((t = 0; t <= trials; t++)); do
   pid=$(crowd "$down" "$up" "$idle" "$size" "r$t")
   until_json "r$t" ".open == $n" 60 || { bad "only $(result "r$t" | jq -c '{open, failed: .failed[:3]}') opened"; break; }
   sleep "${BEFORE:-2}"
-  if [ "$t" != 0 ]; then { sudo perf record -a -g -F 199 -o "$out/perf-$t.data" -- sleep 9 >/dev/null 2>&1 & } ; fi
+  x "$S" "kill -USR2 \$(cat /srv/pid)"
   if [ "$t" != 0 ] && [ -n "${CAPTURE_ONLY:-}" ]; then
-    say "captures only"; warm "$S"; say "captures made"
+    say "captures only"; [ -n "${NOTHING:-}" ] || warm "$S"; say "captures made"
   elif [ "$t" != 0 ]; then
     split_off 2 "copy-$t" "10.64.200.$t" || { bad "no split"; break; }
     say "$(now) split done"; so=$(connections "$S"); ko=$(connections "$K"); done=$(result "r$t" | jq .ok)
