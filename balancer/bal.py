@@ -57,6 +57,7 @@ def setup(address, vip, backend):
     nft(f"""table {T} {{
   map owner {{ type ipv4_addr . inet_service : mark; size 262144; flags dynamic,timeout; timeout 1h; }}
   set closed {{ type ipv4_addr . inet_service; size 262144; flags dynamic,timeout; timeout 1h; }}
+  set held {{ type ipv4_addr . inet_service; }}
   map tunnels {{ type ifname : verdict; }}
   chain fresh {{ meta mark set 1; }}
   chain steer {{
