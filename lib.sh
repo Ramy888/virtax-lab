@@ -79,9 +79,10 @@ warm() { local p; p=$(vx machine capture "$1" --name "warm-$(now)" --json | jq -
 # quiet MACHINE: until its server has read all it was sent, seen three times in a row. What it has not
 # read when it is forked, both machines would act on.
 quiet() {
-  x "$1" 'z=0; end=$(($(date +%s) + 10)); while [ $(date +%s) -lt $end ]; do
-    if ss -Htn state established sport = :443 | awk "\$1 > 0 { exit 1 }"; then z=$((z + 1)); [ $z = 3 ] && exit 0; else z=0; fi; sleep 0.02; done
-    echo "unread: $(ss -Htn state established sport = :443 | awk "\$1 > 0 { n++; s += \$1 } END { print n + 0, \"sockets,\", s + 0, \"bytes\" }")"; exit 1'
+  x "$1" 'z=0; n=0; end=$(($(date +%s) + 10)); while [ $(date +%s) -lt $end ]; do
+    now=$(ss -Htn state established sport = :443 | awk "\$1 > 0 { n++; s += \$1 } END { print n + 0, s + 0 }")
+    [ $((n % 10)) = 0 ] && echo "$(cut -d" " -f1 /proc/uptime)s: $now"; n=$((n + 1))
+    if [ "$now" = "0 0" ]; then z=$((z + 1)); [ $z = 3 ] && exit 0; else z=0; fi; sleep 0.02; done; exit 1' > "$out/drain-$(now).txt"
 }
 # split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections
 split_off() {
@@ -91,6 +92,7 @@ split_off() {
   t1=$(now)
   if [ -z "${NO_DRAIN:-}" ]; then
     bal drain 1; quiet "$S" || { bal release; say "the server never caught up with its clients: not split"; return 1; }
+    say "read everything after $(( $(now) - t1 )) ms; unread sockets and bytes: $(awk '{ printf "%s%s/%s", (NR > 1 ? ", " : ""), $2, $3 }' "$(ls -t "$out"/drain-*.txt | head -1)")"
     # What was written meanwhile is saved now, while downloads still flow. Nothing new came in, so the
     # server is still quiet after it.
     [ -n "${NO_WARM:-}" ] || warm "$S"
