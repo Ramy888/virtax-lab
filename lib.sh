@@ -66,13 +66,15 @@ stage() {
   put "$B" balancer/bal.py /bal.py
   x "$B" "setsid python3 /bal.py serve >/bal.log 2>&1 </dev/null & while [ ! -p /run/bal.out ]; do sleep 0.1; done"; bal setup "$b" "$VIP" "$s"
   x "$S" "setsid python3 /srv/own.py \$(cat /srv/pid) >/srv/own.log 2>&1 </dev/null & while [ ! -p /run/own.out ]; do sleep 0.1; done"
+  # The first save is of all the memory there is, and slows the server down: it is made before it is busy.
+  warm "$S"
   x "$C" "setsid tcpdump -i eth0 -B 32768 -s 80 -w /tmp/c.pcap tcp port 443 >/dev/null 2>/tmp/c.err </dev/null & sleep 1"
 }
 # Both helpers stay running, and are asked over a pair of pipes: starting Python takes longer than a fork.
 ask() { local a; a=$(x "$1" "echo '$3' > /run/$2.in; cat /run/$2.out"); case $a in error*|"") say "$2: $a" >&2; return 1 ;; esac; echo "$a"; }
 bal() { ask "$B" bal "$*"; }
 own() { ask "$1" own "$2"; }
-K=
+K= WARM=()
 diagnose() {
   set +e
   for m in "$C" "$B" "$S" "$K"; do [ -n "$m" ] && { echo "== $m"; x "$m" "ip -d -s addr; ip rule; ip route show table all; nft list ruleset | cut -c1-400 | head -150; ss -tinm | head -200; nstat -az | grep -E 'Retrans|Reset|PAWS|InErr|Overflow|Drop'; free -m; cat /srv/log /tmp/c.err 2>/dev/null"; }; done > "$out/state.txt" 2>&1
@@ -85,9 +87,9 @@ warm() { local p; p=$(vx machine capture "$1" --name "warm-$(now)" --json | jq -
 # The server is stopped from just before the capture until the copy has its half, so that until then
 # everything can still be called off.
 split_off() {
-  local t=() kept=- dropped=-; WARM=()
+  local t=() kept=- dropped=-
   bal add "$1" "$3" >/dev/null
-  t+=("$(now)"); [ -n "${NO_WARM:-}" ] || { warm "$S"; warm "$S"; }
+  t+=("$(now)"); [ -n "${NO_WARM:-}" ] || warm "$S"
   t+=("$(now)"); bal hold 1 > "$out/moved.txt"
   if [ -n "${CONTROL:-}" ]; then bal unsafe >/dev/null; say "control: nothing is held and ownership is not enforced"; fi
   t+=("$(now)")
@@ -101,13 +103,28 @@ split_off() {
   t+=("$(now)")
   say "moved $(wc -l < "$out/moved.txt") connections: held $((t[6] - t[1])) ms, server stopped $((t[7] - t[2])) ms; the copy let go of $kept, the original of $dropped"
   say "step ms: warm up $((t[1] - t[0])), hold $((t[2] - t[1])), stop $((t[3] - t[2])), fork $((t[4] - t[3])), copy lets go $((t[5] - t[4])), commit $((t[6] - t[5])), original lets go $((t[7] - t[6]))"
-  for p in "${WARM[@]}"; do vx point remove "$p" >/dev/null 2>&1 || true; done
+  for p in "${WARM[@]}"; do vx point remove "$p" >/dev/null 2>&1 || true; done; WARM=()
+}
+# watch_and_split N NAME ADDRESS [SECONDS]: splits the server once its one thread has been busy for three
+# seconds in a row. Fails if that has not happened within SECONDS.
+watch_and_split() {
+  local i high=0 load trace=
+  own "$S" busy >/dev/null
+  for ((i = 0; i < ${4:-60}; i++)); do
+    sleep 1; load=$(own "$S" busy); trace="$trace $load"
+    if [ "$load" -ge "${BUSY:-90}" ]; then high=$((high + 1)); else high=0; fi
+    if [ $high = 3 ]; then say "busy %, each second:$trace: splitting"; split_off "$1" "$2" "$3"; return; fi
+  done
+  say "busy %, each second:$trace: not split"; return 1
 }
 unsplit() { # unsplit N: forgets the copy, once its connections have ended
   bal remove "$1" 1 >/dev/null
   vx machine stop "$K" --force --wait >/dev/null; vx machine remove "$K" --disks all >/dev/null; K=
 }
 connections() { x "$1" "ss -Htn state established sport = :443 | wc -l"; }
+crowd() { x "$C" "cd /srv; ulimit -n 65536; setsid node client.js $b $1 $2 $3 $4 /srv/$5 >/srv/$5.log 2>&1 </dev/null & echo \$!"; }
+result() { x "$C" "cat /srv/$1 2>/dev/null || echo '{}'"; }
+until_json() { local i; for ((i = 0; i < $3; i++)); do result "$1" | jq -e "$2" >/dev/null && return 0; sleep 0.5; done; return 1; }
 # audit EXPECTED: what the client's own capture says. Exactly EXPECTED connections were ever opened (a
 # port used again later has another first sequence number; a repeated SYN has the same), no reset, and
 # once a copy (TTL 42) has spoken on a connection, never again the original (TTL 41).

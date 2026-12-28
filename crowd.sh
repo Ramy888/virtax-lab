@@ -10,9 +10,6 @@ size=$((${TOTAL_MB:-900} * 1048576 / (down + up)))
 stage
 trap diagnose EXIT
 put "$C" guest/client.js /srv/client.js
-crowd() { x "$C" "cd /srv; ulimit -n 65536; setsid node client.js $b $1 $2 $3 $4 /srv/$5 >/srv/$5.log 2>&1 </dev/null & echo \$!"; }
-result() { x "$C" "cat /srv/$1 2>/dev/null || echo '{}'"; }
-until_json() { local i; for ((i = 0; i < $3; i++)); do result "$1" | jq -e "$2" >/dev/null && return 0; sleep 0.5; done; return 1; }
 
 failed=0 rounds=0
 bad() { say "FAIL $*"; failed=$((failed + 1)); }

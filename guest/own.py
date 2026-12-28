@@ -7,6 +7,7 @@ own.py PID. Takes one command at a time from /run/own.in and answers in /run/own
            runs on (the original)
   keep     it lets go of all the others and runs on (the copy)
   go       it runs on, nothing changed (the split was called off)
+  busy     how much of a processor its main thread has used since this was last asked, in percent
 
 A copied machine has every socket of the original, with whatever clients had sent and the server had
 not read yet: a request read in both would be acted on in both. So the process is stopped before the
@@ -42,7 +43,16 @@ def let_go(pid, unwanted):
             n += 1
     return n
 
+last = None
+def busy(pid):
+    global last
+    fields = open(f"/proc/{pid}/task/{pid}/stat").read().rpartition(")")[2].split()
+    now = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"), time.monotonic()
+    before, last = last or (now[0], now[1] - 1), now
+    return str(round(100 * (now[0] - before[0]) / (now[1] - before[1])))
+
 def do(what, pid):
+    if what == "busy": return busy(pid)
     if what == "stop":
         os.kill(pid, signal.SIGSTOP)
         while not stopped(pid): time.sleep(0.001)
