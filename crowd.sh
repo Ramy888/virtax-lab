@@ -12,7 +12,8 @@ trap diagnose EXIT
 put "$C" guest/client.js /srv/client.js
 put "$S" sample.py /srv/sample.py; x "$S" "setsid python3 /srv/sample.py guest >/run/sample 2>&1 </dev/null & true"
 sudo python3 sample.py host > "$out/host.txt" 2>&1 & sampler=$!
-trap 'sudo pkill -P $sampler; kill $sampler; x "$S" "cat /run/sample" > "$out/guest-server.txt"; diagnose' EXIT
+lscpu > "$out/cpu.txt"
+trap 'sudo pkill -P $sampler; sudo rm -f "$out"/perf-*.data; x "$S" "cat /run/sample" > "$out/guest-server.txt"; diagnose' EXIT
 
 failed=0 rounds=0
 bad() { say "FAIL $*"; failed=$((failed + 1)); }
@@ -25,7 +26,7 @@ for ((t = 0; t <= trials; t++)); do
   sleep "${BEFORE:-2}"
   if [ "$t" != 0 ]; then { sudo perf record -a -g -F 199 -o "$out/perf-$t.data" -- sleep 9 >/dev/null 2>&1 & } ; fi
   if [ "$t" != 0 ] && [ -n "${CAPTURE_ONLY:-}" ]; then
-    say "captures only"; for i in 1 2; do warm "$S"; done; say "captures made"
+    say "captures only"; warm "$S"; say "captures made"
   elif [ "$t" != 0 ]; then
     split_off 2 "copy-$t" "10.64.200.$t" || { bad "no split"; break; }
     say "$(now) split done"; so=$(connections "$S"); ko=$(connections "$K"); done=$(result "r$t" | jq .ok)
@@ -49,6 +50,11 @@ for ((t = 0; t <= trials; t++)); do
   [ -z "$K" ] || { x "$K" "cat /run/sample" > "$out/guest-copy-$t.txt"; unsplit 2; }
   [ "$failed" = 0 ] || break
 done
-for f in "$out"/perf-*.data; do sudo perf report -i "$f" --no-children -g none --sort comm,dso,symbol --stdio 2>/dev/null | grep -v '^#' | head -60 > "$f.txt"; sudo perf report -i "$f" --no-children -g caller,0.5,callee --max-stack 14 --sort symbol --stdio 2>/dev/null | grep -v '^#' | head -400 > "$f.graph.txt"; sudo rm -f "$f"; done
+shopt -s nullglob
+for f in "$out"/perf-*.data; do
+  { sudo perf report -i "$f" --no-children -g none --sort comm,dso,symbol --stdio 2>/dev/null | grep -v '^#' | head -60 > "$f.txt"; } || true
+  { sudo perf report -i "$f" --no-children -g caller,0.5,callee --max-stack 16 --sort symbol --stdio 2>/dev/null | grep -v '^#' | head -500 > "$f.graph.txt"; } || true
+  sudo rm -f "$f"
+done
 audit $((rounds * (n + 20))) || failed=$((failed + 1))
 [ "$failed" = 0 ] && say "PASS: $trials splits of $n connections" || { say "FAILED: $failed"; exit 1; }
