@@ -8,8 +8,9 @@
   bal.py release                       call it off: nothing is held any more
   bal.py remove N 1                    forget backend N; new connections are spread over 1
   bal.py unsafe                        for the control experiment: enforce nothing
+  bal.py serve                         stay, and take these from /run/bal.in, answering in /run/bal.out
 """
-import json, subprocess, sys
+import json, os, subprocess, sys
 
 T = "ip split"
 IN, OUT = "ip saddr . tcp sport", "ip daddr . tcp dport"
@@ -81,9 +82,9 @@ def hold(source):
     closed = {k for k, _ in elements("closed")}
     mine = sorted(k for k, owner in elements("owner", "map") if owner == int(source) and k not in closed)
     half = mine[1::2]
-    if not half: sys.exit("nothing to move")
+    if not half: raise ValueError("nothing to move")
     nft(f"add element {T} held {{ {keys(half)} }}\n")
-    print("\n".join(f"{a} {p}" for a, p in half))
+    return "\n".join(f"{a} {p}" for a, p in half)
 
 RELEASE = f"flush set {T} held\n"
 
@@ -105,6 +106,17 @@ def remove(n, backends):
 def unsafe():
     nft("".join(f"flush chain {T} from{n}\nadd rule {T} from{n} ip ttl set {40 + n}\n" for n in (1, 2)))
 
+COMMANDS = {"setup": setup, "add": lambda n, a: tunnel(int(n), a), "hold": hold, "commit": commit,
+            "release": lambda: nft(RELEASE), "remove": remove, "unsafe": unsafe}
+
+def serve():
+    for end in ("in", "out"): os.mkfifo(f"/run/bal.{end}")
+    while True:
+        name, *args = open("/run/bal.in").read().split()
+        try: answer = COMMANDS[name](*args) or "ok"
+        except Exception as e: answer = f"error: {name}: {e!r}"
+        with open("/run/bal.out", "w") as out: out.write(answer + "\n")
+
 if __name__ == "__main__":
-    name, args = sys.argv[1], sys.argv[2:]
-    {"setup": setup, "add": lambda n, a: tunnel(int(n), a), "hold": hold, "commit": commit, "release": lambda: nft(RELEASE), "remove": remove, "unsafe": unsafe}[name](*args)
+    if sys.argv[1] == "serve": serve()
+    else: print(COMMANDS[sys.argv[1]](*sys.argv[2:]) or "ok")

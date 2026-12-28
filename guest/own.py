@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Runs inside the server's machine, and in the copy of it.
+"""Runs all the time beside the server, so that a copy of the machine is born with it already running:
+own.py PID. Takes one command at a time from /run/own.in and answers in /run/own.out:
 
-  own.py stop PID < LIST     stop the process, and remember LIST: a client's "address port" a line
-  own.py drop PID            it lets go of the connections in LIST and runs on (the original)
-  own.py keep PID            it lets go of all the others and runs on (the copy)
-  own.py go PID              it runs on, nothing changed (the split was called off)
+  stop     stop the process
+  drop     it lets go of the connections in /run/moved, a client's "address port" a line, and
+           runs on (the original)
+  keep     it lets go of all the others and runs on (the copy)
+  go       it runs on, nothing changed (the split was called off)
 
 A copied machine has every socket of the original, with whatever clients had sent and the server had
 not read yet: a request read in both would be acted on in both. So the process is stopped before the
@@ -40,14 +42,22 @@ def let_go(pid, unwanted):
             n += 1
     return n
 
-what, pid = sys.argv[1], int(sys.argv[2])
-if what == "stop":
-    moved = sys.stdin.read()
-    with open(LIST, "w") as f: f.write(moved)
-    os.kill(pid, signal.SIGSTOP)
-    while not stopped(pid): time.sleep(0.001)
-else:
+def do(what, pid):
+    if what == "stop":
+        os.kill(pid, signal.SIGSTOP)
+        while not stopped(pid): time.sleep(0.001)
+        return "stopped"
+    n = 0
     if what != "go":
         moved = {(a, int(p)) for a, p in (line.split() for line in open(LIST))}
-        print(let_go(pid, (lambda c: c in moved) if what == "drop" else (lambda c: c not in moved)))
+        n = let_go(pid, {"drop": lambda c: c in moved, "keep": lambda c: c not in moved}[what])
     os.kill(pid, signal.SIGCONT)
+    return str(n)
+
+if __name__ == "__main__":
+    for end in ("in", "out"): os.mkfifo(f"/run/own.{end}")
+    while True:
+        what = open("/run/own.in").read().strip()
+        try: answer = do(what, int(sys.argv[1]))
+        except Exception as e: answer = f"error: {what}: {e!r}"
+        with open("/run/own.out", "w") as out: out.write(answer + "\n")

@@ -49,7 +49,8 @@ check() {
 
 # stage: a client, a balancer and a busy server. Sets C B S and c b s.
 # client -> balancer (its own address, port 443) -> IPIP tunnel -> server or a copy of it, all holding $VIP.
-# The server's retransmissions are kept close together: they are what ends a client's wait after a split.
+# The server's retransmissions are kept close together, as they are what ends a client's wait after a
+# split, and its receive buffers small, as what is in them is what it has to catch up with then.
 stage() {
   network lab; image
   MEMORY=1G machine client; C=$M; c=$(address "$C")
@@ -58,14 +59,19 @@ stage() {
   say "client $c, balancer $b, server $s"
   x "$S" "ip addr add $VIP/32 dev lo; ip link add t0 type ipip remote $b; ip link set t0 mtu 1400 up
     sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.t0.rp_filter=0 net.core.somaxconn=4096 net.ipv4.tcp_max_syn_backlog=4096
-    sysctl -qw net.ipv4.tcp_rto_max_ms=1000
+    sysctl -qw net.ipv4.tcp_rto_max_ms=1000 net.ipv4.tcp_rmem='4096 65536 131072'
     ip rule add from $VIP lookup 100 priority 100; ip route add default dev t0 table 100"
   serve "$S" "${BURN:-4000}"
   x "$S" "cat /srv/cert.pem" > "$out/cert.pem"; x "$C" "mkdir -p /srv"; put "$C" "$out/cert.pem" /srv/cert.pem
-  put "$B" balancer/bal.py /bal.py; bal setup "$b" "$VIP" "$s"
+  put "$B" balancer/bal.py /bal.py
+  x "$B" "setsid python3 /bal.py serve >/bal.log 2>&1 </dev/null & while [ ! -p /run/bal.out ]; do sleep 0.1; done"; bal setup "$b" "$VIP" "$s"
+  x "$S" "setsid python3 /srv/own.py \$(cat /srv/pid) >/srv/own.log 2>&1 </dev/null & while [ ! -p /run/own.out ]; do sleep 0.1; done"
   x "$C" "setsid tcpdump -i eth0 -B 32768 -s 80 -w /tmp/c.pcap tcp port 443 >/dev/null 2>/tmp/c.err </dev/null & sleep 1"
 }
-bal() { x "$B" "python3 /bal.py $*"; }
+# Both helpers stay running, and are asked over a pair of pipes: starting Python takes longer than a fork.
+ask() { local a; a=$(x "$1" "echo '$3' > /run/$2.in; cat /run/$2.out"); case $a in error*|"") say "$2: $a" >&2; return 1 ;; esac; echo "$a"; }
+bal() { ask "$B" bal "$*"; }
+own() { ask "$1" own "$2"; }
 K=
 diagnose() {
   set +e
@@ -75,29 +81,30 @@ diagnose() {
 # warm MACHINE: a point taken for nothing but its memory being saved. The one that counts, taken
 # while clients wait, then has only what changed since to save.
 warm() { local p; p=$(vx machine capture "$1" --name "warm-$(now)" --json | jq -r .id); vx point wait "$p" >/dev/null 2>&1; WARM+=("$p"); }
-own() { x "$1" "python3 /srv/own.py $2 \$(cat /srv/pid)"; }
 # split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections.
 # The server is stopped from just before the capture until the copy has its half, so that until then
 # everything can still be called off.
 split_off() {
-  local t0 t1 t2 dropped; WARM=()
-  bal add "$1" "$3"
-  t0=$(now); [ -n "${NO_WARM:-}" ] || { warm "$S"; warm "$S"; }
-  t1=$(now); bal hold 1 > "$out/moved.txt"
-  if [ -n "${CONTROL:-}" ]; then bal unsafe; say "control: nothing is held and ownership is not enforced"; fi
-  t2=$(now)
-  [ -n "${NO_OWN:-}" ] || vx machine exec "$S" --input -- sh -c 'python3 /srv/own.py stop $(cat /srv/pid)' < "$out/moved.txt"
+  local t=() kept=- dropped=-; WARM=()
+  bal add "$1" "$3" >/dev/null
+  t+=("$(now)"); [ -n "${NO_WARM:-}" ] || { warm "$S"; warm "$S"; }
+  t+=("$(now)"); bal hold 1 > "$out/moved.txt"
+  if [ -n "${CONTROL:-}" ]; then bal unsafe >/dev/null; say "control: nothing is held and ownership is not enforced"; fi
+  t+=("$(now)")
+  if [ -z "${NO_OWN:-}" ]; then vx machine exec "$S" --input -- sh -c 'cat > /run/moved' < "$out/moved.txt"; own "$S" stop >/dev/null; fi
+  t+=("$(now)")
   if ! fork "$S" "$2" "$3"; then own "$S" go; bal release; return 1; fi
   K=$M
-  if [ -z "${NO_OWN:-}" ]; then
-    dropped="the copy let go of $(own "$K" keep)"; bal commit "$1" "1,$1"
-    dropped="$dropped, the original of $(own "$S" drop)"
-  else bal commit "$1" "1,$1"; dropped="nobody let go of anything"; fi
-  say "moved $(wc -l < "$out/moved.txt") connections: warmed up $((t1 - t0)) ms, held $(( $(now) - t1 )) ms, server stopped $(( $(now) - t2 )) ms; $dropped"
+  t+=("$(now)"); [ -n "${NO_OWN:-}" ] || kept=$(own "$K" keep)
+  t+=("$(now)"); bal commit "$1" "1,$1" >/dev/null
+  t+=("$(now)"); [ -n "${NO_OWN:-}" ] || dropped=$(own "$S" drop)
+  t+=("$(now)")
+  say "moved $(wc -l < "$out/moved.txt") connections: held $((t[6] - t[1])) ms, server stopped $((t[7] - t[2])) ms; the copy let go of $kept, the original of $dropped"
+  say "step ms: warm up $((t[1] - t[0])), hold $((t[2] - t[1])), stop $((t[3] - t[2])), fork $((t[4] - t[3])), copy lets go $((t[5] - t[4])), commit $((t[6] - t[5])), original lets go $((t[7] - t[6]))"
   for p in "${WARM[@]}"; do vx point remove "$p" >/dev/null 2>&1 || true; done
 }
 unsplit() { # unsplit N: forgets the copy, once its connections have ended
-  bal remove "$1" 1
+  bal remove "$1" 1 >/dev/null
   vx machine stop "$K" --force --wait >/dev/null; vx machine remove "$K" --disks all >/dev/null; K=
 }
 connections() { x "$1" "ss -Htn state established sport = :443 | wc -l"; }
