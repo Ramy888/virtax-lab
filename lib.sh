@@ -80,8 +80,9 @@ diagnose() {
   for m in "$C" "$B" "$S" "$K"; do [ -n "$m" ] && { echo "== $m"; x "$m" "ip -d -s addr; ip rule; ip route show table all; nft list ruleset | cut -c1-400 | head -150; ss -tinm | head -200; nstat -az | grep -E 'Retrans|Reset|PAWS|InErr|Overflow|Drop'; free -m; cat /srv/log /tmp/c.err 2>/dev/null"; }; done > "$out/state.txt" 2>&1
   x "$C" "pkill tcpdump; true"
 }
-# warm MACHINE: a point taken for nothing but its memory being saved. The one that counts, taken
-# while clients wait, then has only what changed since to save.
+# warm MACHINE: a point taken for nothing but its memory being saved, so that later ones only have what
+# changed since to save. Never under load: every page written after a capture is copied first, and with
+# 1,000 busy connections that alone, without any split, kept downloads waiting for 6-10 s.
 warm() { local p; p=$(vx machine capture "$1" --name "warm-$(now)" --json | jq -r .id); vx point wait "$p" >/dev/null 2>&1; WARM+=("$p"); }
 # split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections.
 # The server is stopped from just before the capture until the copy has its half, so that until then
@@ -89,7 +90,6 @@ warm() { local p; p=$(vx machine capture "$1" --name "warm-$(now)" --json | jq -
 split_off() {
   local t=() kept=- dropped=-
   bal add "$1" "$3" >/dev/null
-  t+=("$(now)"); [ -n "${NO_WARM:-}" ] || warm "$S"
   t+=("$(now)"); bal hold 1 > "$out/moved.txt"
   if [ -n "${CONTROL:-}" ]; then bal unsafe >/dev/null; say "control: nothing is held and ownership is not enforced"; fi
   t+=("$(now)")
@@ -101,8 +101,8 @@ split_off() {
   t+=("$(now)"); bal commit "$1" "1,$1" >/dev/null
   t+=("$(now)"); [ -n "${NO_OWN:-}" ] || dropped=$(own "$S" drop)
   t+=("$(now)")
-  say "moved $(wc -l < "$out/moved.txt") connections: held $((t[6] - t[1])) ms, server stopped $((t[7] - t[2])) ms; the copy let go of $kept, the original of $dropped"
-  say "step ms: warm up $((t[1] - t[0])), hold $((t[2] - t[1])), stop $((t[3] - t[2])), fork $((t[4] - t[3])), copy lets go $((t[5] - t[4])), commit $((t[6] - t[5])), original lets go $((t[7] - t[6]))"
+  say "moved $(wc -l < "$out/moved.txt") connections: held $((t[5] - t[0])) ms, server stopped $((t[6] - t[1])) ms; the copy let go of $kept, the original of $dropped"
+  say "step ms: hold $((t[1] - t[0])), stop $((t[2] - t[1])), fork $((t[3] - t[2])), copy lets go $((t[4] - t[3])), commit $((t[5] - t[4])), original lets go $((t[6] - t[5]))"
   for p in "${WARM[@]}"; do vx point remove "$p" >/dev/null 2>&1 || true; done; WARM=()
 }
 # watch_and_split N NAME ADDRESS [SECONDS]: splits the server once its one thread has been busy for three
