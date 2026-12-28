@@ -14,7 +14,7 @@ image() { IMAGE=$(vx disk from-image docker.io/library/node:24-alpine --name bas
 machine() {
   local name=$1 disk; shift
   disk=$(vx disk copy "$IMAGE" --name "$name-boot" --json | jq -r .id); vx disk wait "$disk" >/dev/null
-  M=$(vx machine create "$disk" --name "$name" --memory 512M --net "eth0=$NET" "$@" --wait --json -- sleep infinity | jq -r .id)
+  M=$(vx machine create "$disk" --name "$name" --memory "${MEMORY:-512M}" --net "eth0=$NET" "$@" --wait --json -- sleep infinity | jq -r .id)
   x "$M" "apk add -q --no-progress iproute2 iproute2-ss nftables tcpdump curl openssl"
 }
 # fork SOURCE NAME ADDRESS: sets M and the times it took
@@ -30,7 +30,7 @@ fork() {
 serve() { # serve MACHINE BURN
   put "$1" guest/server.js /srv/server.js
   x "$1" "cd /srv && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=vip.test -addext subjectAltName=DNS:vip.test 2>/dev/null
-    BURN=$2 setsid node server.js >/srv/log 2>&1 </dev/null & sleep 2; ss -ltn | grep -q :443"
+    ulimit -n 65536; BURN=$2 setsid node server.js >/srv/log 2>&1 </dev/null & sleep 2; ss -ltn | grep -q :443"
 }
 # get CLIENT TAG LOCALPORT KEY BYTES CONNECT_TO: starts one download, no retries
 get() {
@@ -47,72 +47,58 @@ check() {
 }
 
 # stage: a client, a balancer and a busy server. Sets C B S and c b s.
-# client -> balancer (its own address, port 443) -> IPIP tunnel -> server or its copy, both holding $VIP.
-# The balancer keeps no connection state: two nft sets say which connections are held and which are the copy's.
+# client -> balancer (its own address, port 443) -> IPIP tunnel -> server or a copy of it, all holding $VIP.
 stage() {
-network lab; image
-machine client; C=$M; c=$(address "$C")
-machine balancer; B=$M; b=$(address "$B")
-machine server --most-cpus 2; S=$M; s=$(address "$S")
-say "client $c, balancer $b, server $s"
-
-x "$S" "ip addr add $VIP/32 dev lo; ip link add t0 type ipip remote $b; ip link set t0 mtu 1400 up
-  sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.t0.rp_filter=0
-  ip rule add from $VIP lookup 100 priority 100; ip route add default dev t0 table 100"
-serve "$S" "${BURN:-4000}"
-x "$S" "cat /srv/cert.pem" > "$out/cert.pem"; x "$C" "mkdir -p /srv"; put "$C" "$out/cert.pem" /srv/cert.pem
-
-# fwmark_reflect: the reset for a packet goes back down the tunnel the packet came up.
-cat > "$out/balancer.nft" <<N
-table ip split {
-  set held { type ipv4_addr . inet_service; }
-  set moved { type ipv4_addr . inet_service; }
-  counter parent_refused { }
-  counter copy_refused { }
-  chain in {
-    type filter hook prerouting priority -300; policy accept;
-    iifname "eth0" ip daddr $b tcp dport 443 jump steer
-  }
-  chain steer {
-    ip saddr . tcp sport @held drop
-    meta mark set 1
-    ip saddr . tcp sport @moved meta mark set 2
-    ip daddr set $VIP
-  }
-  chain owner {
-    type filter hook forward priority 0; policy accept;
-    iifname { "parent", "copy" } ip daddr . tcp dport @held drop
-    iifname "parent" ip daddr . tcp dport @moved meta mark set 1 counter name parent_refused reject with tcp reset
-    iifname "copy" ip daddr . tcp dport != @moved meta mark set 2 counter name copy_refused reject with tcp reset
-    iifname "parent" ip ttl set 41
-    iifname "copy" ip ttl set 42
-  }
-  chain out {
-    type filter hook postrouting priority 0; policy accept;
-    oifname "eth0" ip saddr $VIP ip saddr set $b
-  }
+  network lab; image
+  MEMORY=1G machine client; C=$M; c=$(address "$C")
+  machine balancer; B=$M; b=$(address "$B"); x "$B" "apk add -q --no-progress python3"
+  MEMORY=1G machine server --most-cpus 2; S=$M; s=$(address "$S")
+  say "client $c, balancer $b, server $s"
+  x "$S" "ip addr add $VIP/32 dev lo; ip link add t0 type ipip remote $b; ip link set t0 mtu 1400 up
+    sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.t0.rp_filter=0 net.core.somaxconn=4096 net.ipv4.tcp_max_syn_backlog=4096
+    ip rule add from $VIP lookup 100 priority 100; ip route add default dev t0 table 100"
+  serve "$S" "${BURN:-4000}"
+  x "$S" "cat /srv/cert.pem" > "$out/cert.pem"; x "$C" "mkdir -p /srv"; put "$C" "$out/cert.pem" /srv/cert.pem
+  put "$B" balancer/bal.py /bal.py; bal setup "$b" "$VIP" "$s"
+  x "$C" "setsid tcpdump -i eth0 -B 32768 -s 80 -w /tmp/c.pcap tcp port 443 >/dev/null 2>/tmp/c.err </dev/null & sleep 1"
 }
-N
-put "$B" "$out/balancer.nft" /balancer.nft
-x "$B" "sysctl -qw net.ipv4.ip_forward=1 net.ipv4.fwmark_reflect=1 net.ipv4.conf.all.rp_filter=0
-  ip link add parent type ipip remote $s; ip link set parent mtu 1400 up
-  ip rule add fwmark 1 lookup 101; ip route add default dev parent table 101; ip rule add fwmark 2 lookup 102
-  sysctl -qw net.ipv4.conf.parent.rp_filter=0 net.ipv4.conf.eth0.rp_filter=0; nft -f /balancer.nft"
-x "$C" "setsid tcpdump -i eth0 -s 80 -w /tmp/c.pcap tcp port 443 >/dev/null 2>&1 </dev/null & sleep 1"
-}
+bal() { x "$B" "python3 /bal.py $*"; }
 K=
 diagnose() {
   set +e
-  for m in "$C" "$B" "$S" "$K"; do [ -n "$m" ] && { echo "== $m"; x "$m" "ip -d -s addr; ip rule; ip route show table all; nft list ruleset; ss -tinm; nstat -az | grep -E 'Retrans|Reset|PAWS|InErr'; cat /srv/log 2>/dev/null"; }; done > "$out/state.txt" 2>&1
-  x "$C" "pkill tcpdump; sleep 1; true"; vx machine fs read "$C" /tmp/c.pcap --output "$out/client.pcap"
+  for m in "$C" "$B" "$S" "$K"; do [ -n "$m" ] && { echo "== $m"; x "$m" "ip -d -s addr; ip rule; ip route show table all; nft list ruleset | cut -c1-400 | head -150; ss -tinm | head -200; nstat -az | grep -E 'Retrans|Reset|PAWS|InErr|Overflow|Drop'; free -m; cat /srv/log /tmp/c.err 2>/dev/null"; }; done > "$out/state.txt" 2>&1
+  x "$C" "pkill tcpdump; true"
 }
-# split_off NAME ADDRESS SET: forks the server into K and gives it the connections of SET
+# split_off N NAME ADDRESS: forks the server, and gives the copy half of its connections
 split_off() {
   local held
-  x "$B" "ip link add copy type ipip remote $2; ip link set copy mtu 1400 up; sysctl -qw net.ipv4.conf.copy.rp_filter=0; ip route replace default dev copy table 102"
-  held=$(now); x "$B" "nft 'add element ip split held $3'"
-  fork "$S" "$1" "$2"; K=$M
-  # One transaction: at no instant do both, or neither, own a connection.
-  x "$B" "nft 'add element ip split moved $3; flush set ip split held'"
+  bal add "$1" "$3"
+  held=$(now); say "moving $(bal hold 1 "${DRAIN:-50}") connections"
+  [ -z "${CONTROL:-}" ] || { bal unsafe; say "control: nothing is held and ownership is not enforced"; }
+  fork "$S" "$2" "$3" || { bal release; return 1; }; K=$M
+  bal commit "$1" "1,$1"
   say "connections held for $(( $(now) - held )) ms"
+  bal retire
+}
+unsplit() { # unsplit N: forgets the copy, once its connections have ended
+  bal remove "$1" 1
+  vx machine stop "$K" --force --wait >/dev/null; vx machine remove "$K" --disks all >/dev/null; K=
+}
+connections() { x "$1" "ss -Htn state established sport = :443 | wc -l"; }
+# audit: what the client's own capture says. One SYN per connection, no reset, and once a copy
+# (TTL 42) has spoken on a connection, never again the original (TTL 41).
+audit() {
+  x "$C" "pkill tcpdump; sleep 1; cat /tmp/c.err; tcpdump -nn -v -r /tmp/c.pcap 2>/dev/null" > "$out/client.txt"
+  grep -E 'dropped by kernel' "$out/client.txt" || true
+  awk -v b="$b" '
+    /^[0-9:.]+ IP/ { ttl = $0; sub(/.*ttl /, "", ttl); sub(/,.*/, "", ttl); next }
+    / > / { from = $1; to = $3; sub(/:$/, "", to); flags = $0; sub(/.*Flags \[/, "", flags); sub(/\].*/, "", flags)
+      if (index(from, b ".443") == 1) { packets++
+        if (flags ~ /R/) reset++
+        if (ttl == 42) { copy++; seen[to] = 1 } else if (ttl == 41) { if (to in seen) late++ } else other++ }
+      else if (flags ~ /S/) syn[from]++ }
+    END { for (k in syn) { n++; if (syn[k] > 1) again++ }
+      for (k in seen) moved++
+      printf "capture: %d connections, %d opened twice, %d served by a copy, %d packets from the balancer (%d from copies), %d resets, %d late packets from the original, %d of unknown origin\n", n, again, moved, packets, copy, reset, late, other
+      exit (n == 0 || again || reset || late || other) }' "$out/client.txt"
 }
