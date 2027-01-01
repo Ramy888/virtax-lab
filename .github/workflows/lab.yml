@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         run: [crowd.sh 1000]
-        again: [1, 2, 3, 4]
-        think: [1]
+        again: [1, 2, 3, 4, 5, 6, 7, 8]
+        think: [0, 1]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
