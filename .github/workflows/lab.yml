@@ -10,18 +10,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   virtax:
-    name: ${{ matrix.run }} (${{ matrix.again }}, think ${{ matrix.think }})
+    name: ${{ matrix.run }}
     strategy:
       fail-fast: false
       matrix:
-        run: [crowd.sh 1000]
-        again: [1, 2, 3, 4, 5, 6, 7, 8]
-        think: [0, 1]
+        run: [split.sh, control.sh ownership, control.sh unread, compare.sh, auto.sh, crowd.sh 100, crowd.sh 1000, crowd.sh 1000 2, crowd.sh 1000 hard]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    env:
-      BEFORE: 0
-      THINK: ${{ matrix.think }}
     steps:
       - uses: actions/checkout@v4
       - run: ./install.sh

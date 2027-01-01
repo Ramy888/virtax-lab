@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# crowd.sh N: N connections at once (60% downloads, 20% uploads, 20% idle), split in the middle, then
+# crowd.sh N [hard]: N connections at once (60% downloads, 20% uploads, 20% idle), split in the middle, then
 # the idle ones ask again and new clients arrive. Every byte is checked, nobody may reconnect, and no
-# request may be acted on by both machines. Round 0 has no split: how long clients wait anyway.
+# request may be acted on by both machines. `hard` splits while many requests are still unread, and has
+# the server work between reading one and acting on it. Round 0 has no split: how long clients wait anyway.
 set -euo pipefail
 . ./lib.sh
+[ "${2:-}" != hard ] || export THINK=1 BEFORE=0
 n=${1:-100} trials=${TRIALS:-2}
 up=$((n / 5)) idle=$((n / 5)); down=$((n - up - idle))
 size=$((${TOTAL_MB:-900} * 1048576 / (down + up)))
