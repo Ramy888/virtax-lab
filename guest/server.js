@@ -7,6 +7,8 @@
 const https = require('https'), fs = require('fs'), os = require('os'), crypto = require('crypto');
 const BURN = Number(process.env.BURN ?? 4000);
 const CHUNK = 65536, zeros = Buffer.alloc(CHUNK);
+// THINK=1: as much work again between reading a download's request and acting on it, for the tests.
+const think = process.env.THINK === '1' ? CHUNK : 0;
 const work = (n) => crypto.pbkdf2Sync('work', 'salt', Math.max(1, Math.round((BURN * n) / CHUNK)), 32, 'sha256');
 const acted = (req) => fs.appendFileSync('/srv/acted', `${req.url.split('?')[1] ?? '-'} ${req.socket.remotePort} ${os.hostname()}\n`);
 
@@ -20,6 +22,7 @@ https.createServer({ key: fs.readFileSync('/srv/key.pem'), cert: fs.readFileSync
   }
   const m = /^\/([0-9a-f]{32})\/(\d{1,12})(\?|$)/.exec(req.url);
   if (!m) return res.writeHead(404).end();
+  if (think) work(think);
   acted(req);
   let left = Number(m[2]);
   const stream = crypto.createCipheriv('aes-128-ctr', Buffer.from(m[1], 'hex'), Buffer.alloc(16));

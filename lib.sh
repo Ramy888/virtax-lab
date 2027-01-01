@@ -31,7 +31,7 @@ fork() {
 serve() { # serve MACHINE BURN
   put "$1" guest/server.js /srv/server.js; put "$1" guest/own.py /srv/own.py; x "$1" "apk add -q --no-progress python3"
   x "$1" "cd /srv && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=vip.test -addext subjectAltName=DNS:vip.test 2>/dev/null
-    ulimit -n 65536; BURN=$2 setsid node server.js >/srv/log 2>&1 </dev/null & sleep 2; pidof node > /srv/pid; ss -ltn | grep -q :443"
+    ulimit -n 65536; BURN=$2 THINK=${THINK:-0} setsid node server.js >/srv/log 2>&1 </dev/null & sleep 2; pidof node > /srv/pid; ss -ltn | grep -q :443"
 }
 # get CLIENT TAG LOCALPORT KEY BYTES CONNECT_TO: starts one download, no retries
 get() {
