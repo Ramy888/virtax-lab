@@ -8,7 +8,7 @@ const https = require('https'), fs = require('fs'), os = require('os'), crypto =
 const BURN = Number(process.env.BURN ?? 4000);
 const CHUNK = 65536, zeros = Buffer.alloc(CHUNK);
 const work = (n) => crypto.pbkdf2Sync('work', 'salt', Math.max(1, Math.round((BURN * n) / CHUNK)), 32, 'sha256');
-const acted = (req) => fs.appendFileSync('/srv/acted', `${req.url.split('?')[1] ?? '-'} ${os.hostname()}\n`);
+const acted = (req) => fs.appendFileSync('/srv/acted', `${req.url.split('?')[1] ?? '-'} ${req.socket.remotePort} ${os.hostname()}\n`);
 
 https.createServer({ key: fs.readFileSync('/srv/key.pem'), cert: fs.readFileSync('/srv/cert.pem'), keepAliveTimeout: 0, requestTimeout: 0 }, (req, res) => {
   res.on('error', () => {}); req.on('error', () => {});

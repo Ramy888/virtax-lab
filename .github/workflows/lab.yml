@@ -10,11 +10,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   virtax:
-    name: ${{ matrix.run }}
+    name: ${{ matrix.run }} (${{ matrix.again }})
     strategy:
       fail-fast: false
       matrix:
-        run: [split.sh, control.sh ownership, control.sh unread, compare.sh, auto.sh, crowd.sh 100, crowd.sh 1000, crowd.sh 1000 2]
+        run: [crowd.sh 1000]
+        again: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:

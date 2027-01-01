@@ -74,7 +74,7 @@ stage() {
 ask() { local a; a=$(x "$1" "echo '$3' > /run/$2.in; cat /run/$2.out"); case $a in error*|"") say "$2: $a" >&2; return 1 ;; esac; echo "$a"; }
 bal() { ask "$B" bal "$*"; }
 own() { ask "$1" own "$2"; }
-K= WARM=()
+K= WARM=() missed=0
 diagnose() {
   set +e
   for m in "$C" "$B" "$S" "$K"; do [ -n "$m" ] && { echo "== $m"; x "$m" "ip -d -s addr; ip rule; ip route show table all; nft list ruleset | cut -c1-400 | head -150; ss -tinm | head -200; nstat -az | grep -E 'Retrans|Reset|PAWS|InErr|Overflow|Drop'; free -m; cat /srv/log /tmp/c.err 2>/dev/null"; }; done > "$out/state.txt" 2>&1
@@ -102,6 +102,8 @@ split_off() {
   t+=("$(now)"); [ -n "${NO_OWN:-}" ] || dropped=$(own "$S" drop)
   t+=("$(now)")
   say "moved $(wc -l < "$out/moved.txt") connections: held $((t[5] - t[0])) ms, server stopped $((t[6] - t[1])) ms; the copy let go of $kept, the original of $dropped"
+  # Any the original still had but did not let go of: it could act on what it had not read of those.
+  [ "$dropped" = - ] || missed=$(($(wc -l < "$out/moved.txt") - dropped))
   say "step ms: hold $((t[1] - t[0])), stop $((t[2] - t[1])), fork $((t[3] - t[2])), copy lets go $((t[4] - t[3])), commit $((t[5] - t[4])), original lets go $((t[6] - t[5]))"
   for p in "${WARM[@]}"; do vx point remove "$p" >/dev/null 2>&1 || true; done; WARM=()
 }

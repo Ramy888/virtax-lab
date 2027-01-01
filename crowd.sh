@@ -22,6 +22,8 @@ for ((t = 0; t <= trials; t++)); do
   sleep "${BEFORE:-2}"
   if [ "$t" != 0 ]; then
     split_off 2 "copy-$t" "10.64.200.$t" || { bad "no split"; break; }
+    cp "$out/moved.txt" "$out/moved-$t.txt"
+    [ "$missed" = 0 ] || bad "the original did not let go of $missed connections that moved"
     so=$(connections "$S"); ko=$(connections "$K"); done=$(result "r$t" | jq .ok)
     cl=$(x "$C" "ss -Htn state established dport = :443 | wc -l")
     say "after it: original $so + copy $ko sockets for the client's $cl; $done of $n were finished"
@@ -39,9 +41,14 @@ for ((t = 0; t <= trials; t++)); do
   twice=$(cut -d' ' -f1 "$out/acted-$t.txt" | sort | uniq -d | wc -l)
   new=$(result "n$t" | jq -r .run)
   say "requests acted on by both machines: $twice; new clients: original $(grep -c "^$new-.* server$" "$out/acted-$t.txt" || true), copy $(grep -c "^$new-.* copy" "$out/acted-$t.txt" || true)"
-  [ "$twice" = 0 ] || bad "$twice requests were acted on twice"
+  if [ "$twice" != 0 ]; then
+    bad "$twice requests were acted on twice"
+    cut -d' ' -f1 "$out/acted-$t.txt" | sort | uniq -d | head -5 | while read -r id; do
+      port=$(grep "^$id " "$out/acted-$t.txt" | head -1 | cut -d' ' -f2)
+      say "$id, port $port: $(grep -q " $port$" "$out/moved-$t.txt" && echo moved || echo stayed)"
+    done
+  fi
   [ -z "$K" ] || unsplit 2
-  [ "$failed" = 0 ] || break
 done
 audit $((rounds * (n + 20))) || failed=$((failed + 1))
 [ "$failed" = 0 ] && say "PASS: $trials splits of $n connections" || { say "FAILED: $failed"; exit 1; }
