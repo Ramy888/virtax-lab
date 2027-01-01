@@ -43,10 +43,13 @@ def tunnel(n, address):
     # had not accepted yet when it was copied, and for whatever goes wrong. Anything else is answered with a reset, made by
     # the kernel from the packet itself, so its sequence number is exactly right; fwmark_reflect sends
     # it back down the tunnel the packet came up.
+    # A connection that has just moved is not answered at all: a reset would end it in the old owner before
+    # that has let go of it, and Linux still hands a program what arrived before a reset.
     nft(f"""add counter {T} refused{n}
 add chain {T} from{n}
 add rule {T} from{n} {OUT} @held drop
 add rule {T} from{n} meta mark set {OUT} map @owner
+add rule {T} from{n} meta mark != {n} {OUT} @moved drop
 add rule {T} from{n} meta mark != {n} meta mark set {n} counter name refused{n} reject with tcp reset
 add rule {T} from{n} tcp flags & (fin | rst) != 0 add @closed {{ {OUT} }}
 add rule {T} from{n} ip ttl set {40 + n}
@@ -59,6 +62,7 @@ def setup(address, vip, backend):
   map owner {{ type ipv4_addr . inet_service : mark; size 262144; flags dynamic,timeout; timeout 1h; }}
   set closed {{ type ipv4_addr . inet_service; size 262144; flags dynamic,timeout; timeout 1h; }}
   set held {{ type ipv4_addr . inet_service; }}
+  set moved {{ type ipv4_addr . inet_service; }}
   map tunnels {{ type ifname : verdict; }}
   chain fresh {{ meta mark set 1; }}
   chain steer {{
@@ -94,6 +98,7 @@ def commit(n, backends):
     moved = ", ".join(f"{a} . {p} {timeout} : {n}" for a, p in held)
     # One transaction: at no instant do two backends, or none, own a connection.
     nft(f"delete element {T} owner {{ {keys(held)} }}\nadd element {T} owner {{ {moved} }}\n"
+        f"flush set {T} moved\nadd element {T} moved {{ {keys(held)} }}\n"
         + RELEASE + fresh(backends))
 
 def remove(n, backends):
