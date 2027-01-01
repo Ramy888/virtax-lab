@@ -90,3 +90,7 @@ Each test expects a fresh install, as on GitHub, where every one has a runner to
 ## Built during the hackathon
 
 Everything in this repository was written during the virtax holiday hackathon, from 27 December 2026. It uses virtax, nftables, Node.js and Python's standard library as they are.
+
+## License
+
+[MIT](LICENSE)
