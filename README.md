@@ -4,7 +4,7 @@
 
 A load balancer can only send *new* connections to a new server. The ones already open stay where they are, on the server that is overloaded. A fork copies the open connections too, but then two machines hold every one of them. Mitosis decides which machine owns which connection, and makes the other one forget it.
 
-[Video, 1:54](https://youtu.be/uLq4OCBbdOU): a real automatic split, replayed from the client's packet capture.
+[Video, 2:29](https://youtu.be/C6m-wg2a1_k): a real automatic split, replayed from the client's packet capture.
 
 ## What was measured
 
